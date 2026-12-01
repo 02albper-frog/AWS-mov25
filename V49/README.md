@@ -15,7 +15,8 @@ med larm till driftmejlet och en budget på 120 USD i månaden.
 
 | Stack | Template | Innehåll |
 |-------|----------|----------|
-| `nordvik-backup` | `templates/01-backup.yaml` | Versionshanterad backup-bucket (30 dagar) och budget med larm. Rivs aldrig |
+| `nordvik-budget` | `templates/00-budget.yaml` | Budget 120 USD/mån med larm. Byggs i us-east-1, eftersom CloudFormation inte kan skapa budgetar från eu-north-1. Rivs aldrig |
+| `nordvik-backup` | `templates/01-backup.yaml` | Versionshanterad backup-bucket (30 dagar). Rivs aldrig |
 | `nordvik-iam` | `templates/02-iam.yaml` | Webbrollen, drift-rollen (MFA, bara eu-north-1), konsult-rollen (bara läsa), grupper och användare |
 | `nordvik-network` | `templates/03-network.yaml` | VPC, subnät i två zoner, NACL:er, security groups, VPC Flow Logs |
 | `nordvik-data` | `templates/04-data.yaml` | Lösenord i Secrets Manager, RDS MariaDB Multi-AZ, EFS |

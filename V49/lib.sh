@@ -17,7 +17,10 @@ set +a
 
 KEY_PATH="$HOME/.ssh/$KeyName.pem"
 KNOWN_HOSTS="$HOME/.ssh/known_hosts_nordvik"
-STACKS=(backup iam network data app monitoring)   # i den ordning de byggs
+STACKS=(backup iam network data app monitoring)   # i den ordning de byggs, i $Region
+# Budgeten byggs i us-east-1: Budgets är en global tjänst och CloudFormation kan inte
+# skapa budgetar från eu-north-1. Den innehåller ingen kunddata.
+BUDGET_REGION=us-east-1
 
 stack_name() { echo "$EnvName-$1"; }
 

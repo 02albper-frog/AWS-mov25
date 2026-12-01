@@ -1,0 +1,56 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik budget - kostnadsbudget pa 120 USD i manaden med larm till driftmejlet.
+  Byggs i us-east-1: Budgets ar en global tjanst for fakturering och kan inte skapas
+  med CloudFormation fran eu-north-1. Budgeten innehaller ingen kunddata, bara en
+  kostnadsgrans och en e-postadress. Stacken rivs inte med resten av miljon.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  BudgetLimitUsd:
+    Type: Number
+    Default: 120
+    Description: Hogsta tillatna kostnad per manad i USD
+  AlarmEmail:
+    Type: String
+    Description: Driftmejlet som far budgetlarmen. Satts i parameters/<miljo>.local.env.
+    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
+    ConstraintDescription: Maste vara en e-postadress
+
+Resources:
+  # Larm nar den faktiska kostnaden passerar 80 % och nar prognosen for manaden
+  # passerar 100 %, sa att driften hinner agera innan taket nas.
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${EnvName}-budget"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlarmEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlarmEmail
+
+Outputs:
+  BudgetName:
+    Value: !Ref MonthlyBudget

@@ -89,6 +89,8 @@ for s in "${STACKS[@]}"; do
   expect "Stacken $(stack_name "$s") är klar" ja \
     "$(yes_if bash -c "[[ '$(stack_status "$s")' =~ ^(CREATE|UPDATE)_COMPLETE$ ]]")"
 done
+expect "Stacken $(stack_name budget) är klar (i $BUDGET_REGION)"    ja \
+  "$(yes_if bash -c "[[ '$(aws cloudformation describe-stacks --region "$BUDGET_REGION" --stack-name "$(stack_name budget)" --query 'Stacks[0].StackStatus' --output text 2> /dev/null)' =~ ^(CREATE|UPDATE)_COMPLETE$ ]]")"
 expect "Nätverket är oförändrat sedan deploy (ingen drift)"   ja "$(yes_if in_sync network)"
 
 echo ""

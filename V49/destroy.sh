@@ -1,6 +1,6 @@
 #!/bin/bash
 # V49: River Nordvik-miljön i omvänd ordning: monitoring -> app -> data -> network -> iam.
-# Backup-stacken med bucketen och budgeten lämnas ALLTID kvar.
+# Backup-stacken med bucketen och budget-stacken (us-east-1) lämnas ALLTID kvar.
 # OBS: har en IAM-användare (nordvik-drift-1 m.fl.) fått lösenord eller MFA för hand
 # måste det tas bort först, annars kan CloudFormation inte radera användaren.
 # Innan servrarna rivs tas en sista backup av databasen och filerna, så att
@@ -65,7 +65,7 @@ delete_stack network
 delete_stack iam
 
 echo ""
-echo "Kvar finns $(stack_name backup) med budgeten och bucketen s3://$BackupBucketName:"
+echo "Kvar finns $(stack_name budget) (i $BUDGET_REGION) och $(stack_name backup) med bucketen s3://$BackupBucketName:"
 aws s3 ls "s3://$BackupBucketName/db/" --region "$Region" | tail -n 3
 aws s3 cp "s3://$BackupBucketName/status/senaste-backup.txt" - --region "$Region" 2> /dev/null
 echo ""

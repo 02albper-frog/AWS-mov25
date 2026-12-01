@@ -2,7 +2,7 @@
 # V49: Bygger hela Nordviks hyresgästportal från templates med CloudFormation.
 # Användning: ./deploy.sh [miljö]      (miljö = fil i parameters/, standard "prod")
 # Stackarna byggs i ordning, eftersom de använder varandras exports:
-#   backup -> iam -> network -> data -> app -> monitoring
+#   budget (us-east-1) -> backup -> iam -> network -> data -> app -> monitoring
 # Körs igen efter en ändring i en template: då uppdateras bara det som ändrats.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -34,16 +34,18 @@ done < <(grep -hE '^[A-Za-z][A-Za-z0-9]*=' "$ENV_FILE" "$LOCAL_ENV_FILE" 2> /dev
 
 echo "== Validerar templates =="
 for t in templates/*.yaml; do
-  aws cloudformation validate-template --region "$Region" --template-body "file://$t" > /dev/null
-  echo "OK: $t"
+  r="$Region"
+  [ "$t" = templates/00-budget.yaml ] && r="$BUDGET_REGION"
+  aws cloudformation validate-template --region "$r" --template-body "file://$t" > /dev/null
+  echo "OK: $t ($r)"
 done
 
-deploy_stack() {  # <stack> <template>
-  local name
+deploy_stack() {  # <stack> <template> [region]
+  local name region="${3:-$Region}"
   name=$(stack_name "$1")
   echo ""
-  echo "== $name ($2) =="
-  aws cloudformation deploy --region "$Region" \
+  echo "== $name ($2, $region) =="
+  aws cloudformation deploy --region "$region" \
     --stack-name "$name" \
     --template-file "$2" \
     --parameter-overrides "${OVERRIDES[@]}" \
@@ -52,7 +54,8 @@ deploy_stack() {  # <stack> <template>
     --no-fail-on-empty-changeset
 }
 
-deploy_stack backup     templates/01-backup.yaml      # bucket och budget, rivs aldrig
+deploy_stack budget     templates/00-budget.yaml "$BUDGET_REGION"   # budget med larm, rivs aldrig
+deploy_stack backup     templates/01-backup.yaml      # backup-bucket, rivs aldrig
 deploy_stack iam        templates/02-iam.yaml
 deploy_stack network    templates/03-network.yaml
 deploy_stack data       templates/04-data.yaml        # RDS Multi-AZ tar ofta 15-25 minuter
@@ -63,6 +66,8 @@ echo ""
 echo "== Stackar =="
 aws cloudformation describe-stacks --region "$Region" \
   --query "Stacks[?starts_with(StackName, '$EnvName-')].[StackName,StackStatus]" --output table
+echo "I $BUDGET_REGION: $(stack_name budget) $(aws cloudformation describe-stacks --region "$BUDGET_REGION" \
+  --stack-name "$(stack_name budget)" --query 'Stacks[0].StackStatus' --output text)"
 
 echo ""
 echo "== Webbservrar i $EnvName-web-asg =="

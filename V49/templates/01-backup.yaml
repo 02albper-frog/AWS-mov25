@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Nordvik backup och budget - langlivade resurser som inte rivs med resten av miljon:
-  versionshanterad S3-bucket for backup av databas och filer (30 dagar) och en
-  kostnadsbudget med larm. Bucketen har DeletionPolicy Retain.
+  Nordvik backup - langlivad, versionshanterad S3-bucket for backup av databas och
+  filer i 30 dagar. Stacken rivs inte med resten av miljon, och bucketen har
+  DeletionPolicy Retain.
 
 Parameters:
   EnvName:
@@ -23,15 +23,6 @@ Parameters:
     Default: 30
     MinValue: 1
     Description: Antal dagar som installationsloggar sparas
-  BudgetLimitUsd:
-    Type: Number
-    Default: 120
-    Description: Hogsta tillatna kostnad per manad i USD
-  AlarmEmail:
-    Type: String
-    Description: Driftmejlet som far budgetlarmen. Satts i parameters/<miljo>.local.env.
-    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
-    ConstraintDescription: Maste vara en e-postadress
 
 Resources:
   # ---------------- Backup-bucket ----------------
@@ -125,37 +116,6 @@ Resources:
               ArnLike:
                 aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvName}-web-ec2-role"
 
-  # ---------------- Budget med larm ----------------
-  # Ligger i den langlivade stacken, sa att kostnadsbevakningen finns kvar aven nar
-  # resten av miljon rivs.
-  MonthlyBudget:
-    Type: AWS::Budgets::Budget
-    Properties:
-      Budget:
-        BudgetName: !Sub "${EnvName}-budget"
-        BudgetType: COST
-        TimeUnit: MONTHLY
-        BudgetLimit:
-          Amount: !Ref BudgetLimitUsd
-          Unit: USD
-      NotificationsWithSubscribers:
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 80
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - SubscriptionType: EMAIL
-              Address: !Ref AlarmEmail
-        - Notification:
-            NotificationType: FORECASTED
-            ComparisonOperator: GREATER_THAN
-            Threshold: 100
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - SubscriptionType: EMAIL
-              Address: !Ref AlarmEmail
-
 Outputs:
   BackupBucketName:
     Value: !Ref BackupBucket
@@ -165,5 +125,3 @@ Outputs:
     Value: !GetAtt BackupBucket.Arn
     Export:
       Name: !Sub "${EnvName}-BackupBucketArn"
-  BudgetName:
-    Value: !Ref MonthlyBudget

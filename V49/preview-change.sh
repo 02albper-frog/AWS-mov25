@@ -5,10 +5,11 @@
 # Genomför sedan ändringen med ./deploy.sh (eller execute-change-set, se utskriften).
 set -euo pipefail
 cd "$(dirname "$0")"
-STACK="${1:?Ange stack: backup, iam, network, data, app eller monitoring}"
+STACK="${1:?Ange stack: budget, backup, iam, network, data, app eller monitoring}"
 source ./lib.sh "${2:-prod}"
 
 case "$STACK" in
+  budget)  TEMPLATE=templates/00-budget.yaml; Region="$BUDGET_REGION" ;;
   backup)  TEMPLATE=templates/01-backup.yaml ;;
   iam)     TEMPLATE=templates/02-iam.yaml ;;
   network) TEMPLATE=templates/03-network.yaml ;;
