@@ -1,0 +1,314 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik IAM - least privilege med flera roller. Webbservrarna far en roll utan
+  lagrade nycklar. IT-drift och den externa konsulten har inga egna behorigheter:
+  de far bara byta till sin roll, och bara med MFA. Drift-rollen ar begransad till
+  eu-north-1 (all data i Sverige), konsult-rollen kan bara lasa.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  Region:
+    Type: String
+    Default: eu-north-1
+    Description: Den enda region dar drift-rollen far skapa och andra resurser
+
+Resources:
+  # =====================================================================
+  # 1. Webbservrarnas roll (instance profile, inga nycklar pa servrarna)
+  # =====================================================================
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvName}-web-ec2-role"
+      Description: "Nordvik webbservrar: backup utan radering, egna losenord, CloudWatch-agenten"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EndastEC2
+            Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref WebRolePolicy
+        # Agenten: skicka matvarden och loggar, lasa AmazonCloudWatch-*-parametrar
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
+
+  WebRolePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${EnvName}-web-ec2-policy"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SkrivOchLasBackuper
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::${Bucket}/db/*"
+                - Bucket: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketName" }
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::${Bucket}/uploads/*"
+                - Bucket: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketName" }
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::${Bucket}/status/*"
+                - Bucket: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketName" }
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::${Bucket}/logs/*"
+                - Bucket: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketName" }
+          - Sid: ListaBackuper
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketArn" }
+            Condition:
+              StringLike:
+                s3:prefix: ["db/*", "uploads/*", "status/*", "db/", "uploads/", "status/"]
+          - Sid: AldrigRadera              # uttryckligt nekande gar fore alla tillatelser
+            Effect: Deny
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:DeleteBucket
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketVersioning
+            Resource: "*"
+          - Sid: SeServrarnaIGruppen
+            Effect: Allow
+            Action:
+              - autoscaling:DescribeAutoScalingInstances
+              - autoscaling:DescribeAutoScalingGroups
+            Resource: "*"               # Describe-anrop stodjer inte begransning per resurs
+          - Sid: LasEndastWordPressHemligheterna
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvName}/db/wordpress-??????"
+              - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${EnvName}/wp/salts-??????"
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${EnvName}-web-ec2-profile"
+      Roles:
+        - !Ref WebRole
+
+  # =====================================================================
+  # 2. IT-drift: administrerar hela miljon, men bara i Sverige och bara med MFA
+  # =====================================================================
+  DriftAdminRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvName}-drift-admin"
+      Description: "Nordviks IT-drift: full administration i eu-north-1, kraver MFA"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AnvandareIKontotMedMfa
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: "true"
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess"
+      Policies:
+        - PolicyName: endast-sverige
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Allt utom globala tjanster nekas utanfor eu-north-1, sa att ingen data
+              # kan hamna i en annan region av misstag.
+              - Sid: NekaAndraRegioner
+                Effect: Deny
+                NotAction:
+                  - iam:*
+                  - sts:*
+                  - budgets:*
+                  - ce:*
+                  - cur:*
+                  - organizations:*
+                  - account:*
+                  - support:*
+                  - health:*
+                  - trustedadvisor:*
+                  - route53:*
+                  - cloudfront:*
+                  - waf:*
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetAccountPublicAccessBlock
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: !Ref Region
+
+  # =====================================================================
+  # 3. Extern konsult: kan bara lasa, aldrig data eller losenord
+  # =====================================================================
+  KonsultReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvName}-konsult-read"
+      Description: "Extern konsult: lasa instanser, larm och loggar, kraver MFA"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AnvandareIKontotMedMfa
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: "true"
+      ManagedPolicyArns:
+        # ViewOnlyAccess: lista och beskriva resurser, men inte lasa innehall
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess"
+        # Larm, matvarden, dashboards och loggrader i CloudWatch
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchReadOnlyAccess"
+      Policies:
+        - PolicyName: aldrig-data-eller-losenord
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: NekaDataOchHemligheter
+                Effect: Deny
+                Action:
+                  - s3:GetObject*
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameter*
+                  - ec2:GetPasswordData
+                  - rds-db:connect
+                Resource: "*"
+              - Sid: NekaAllaAndringar   # skydd om en hanterad policy skulle utokas
+                Effect: Deny
+                Action:
+                  - ec2:Run*
+                  - ec2:Terminate*
+                  - ec2:Stop*
+                  - ec2:Modify*
+                  - ec2:Authorize*
+                  - ec2:Revoke*
+                  - autoscaling:Update*
+                  - autoscaling:Set*
+                  - cloudwatch:Put*
+                  - cloudwatch:Delete*
+                  - cloudwatch:Set*
+                  - logs:Delete*
+                  - logs:Put*
+                  - iam:*
+                Resource: "*"
+
+  # =====================================================================
+  # 4. Grupper och anvandare: bara ratten att byta roll och skota sin egen MFA
+  # =====================================================================
+  SelfServiceMfaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${EnvName}-egen-mfa-och-losenord"
+      Description: Anvandaren far byta sitt losenord och lagga till sin egen MFA-enhet
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SeKontoinstallningar
+            Effect: Allow
+            Action:
+              - iam:GetAccountPasswordPolicy
+              - iam:ListVirtualMFADevices
+            Resource: "*"
+          - Sid: EgenAnvandare
+            Effect: Allow
+            Action:
+              - iam:ChangePassword
+              - iam:GetUser
+              - iam:GetLoginProfile
+              - iam:ListMFADevices
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:ListAccessKeys
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${!aws:username}"
+          - Sid: EgenMfaEnhet
+            Effect: Allow
+            Action:
+              - iam:CreateVirtualMFADevice
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/*"
+
+  DriftGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${EnvName}-drift"
+      ManagedPolicyArns:
+        - !Ref SelfServiceMfaPolicy
+      Policies:
+        - PolicyName: byt-till-drift-admin
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt DriftAdminRole.Arn
+
+  KonsultGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${EnvName}-konsult"
+      ManagedPolicyArns:
+        - !Ref SelfServiceMfaPolicy
+      Policies:
+        - PolicyName: byt-till-konsult-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt KonsultReadRole.Arn
+
+  # Tre personer i IT-drift och en extern konsult. Losenord och MFA satts av
+  # administratoren nar personen borjar, inte i koden.
+  DriftUser1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${EnvName}-drift-1"
+      Groups: [!Ref DriftGroup]
+  DriftUser2:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${EnvName}-drift-2"
+      Groups: [!Ref DriftGroup]
+  DriftUser3:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${EnvName}-drift-3"
+      Groups: [!Ref DriftGroup]
+  KonsultUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${EnvName}-konsult-1"
+      Groups: [!Ref KonsultGroup]
+
+Outputs:
+  WebInstanceProfileName:
+    Value: !Ref WebInstanceProfile
+    Export:
+      Name: !Sub "${EnvName}-WebInstanceProfileName"
+  WebRoleArn:
+    Value: !GetAtt WebRole.Arn
+    Export:
+      Name: !Sub "${EnvName}-WebRoleArn"
+  DriftAdminRoleArn:
+    Value: !GetAtt DriftAdminRole.Arn
+  KonsultReadRoleArn:
+    Value: !GetAtt KonsultReadRole.Arn
+  SwitchRoleDrift:
+    Description: Lank for att byta till drift-rollen i konsolen
+    Value: !Sub "https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${DriftAdminRole}&displayName=nordvik-drift"
+  SwitchRoleKonsult:
+    Description: Lank for att byta till konsult-rollen i konsolen
+    Value: !Sub "https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${KonsultReadRole}&displayName=nordvik-konsult"

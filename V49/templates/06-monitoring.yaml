@@ -1,0 +1,692 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik overvakning - larm till driftmejlet via SNS (CPU over 70 %, minne over 80 %,
+  disk over 80 % och mer), dashboard, sparade sokningar i Logs Insights och tva
+  Lambda-funktioner: nordvik-sajtkoll fragar portalen utifran och nordvik-backupkoll
+  kontrollerar att nattens backup finns. Byggs sist och rivs forst.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "[a-z][a-z0-9-]*"
+  AlarmEmail:
+    Type: String
+    Description: E-postadress som far larmen. Satts i parameters/<miljo>.local.env, inte i koden.
+    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
+    ConstraintDescription: Maste vara en e-postadress
+  CpuAlarmPercent:
+    Type: Number
+    Default: 70
+    Description: Larm nar gruppens genomsnittliga CPU ar over detta i 5 minuter
+  MemoryAvailableAlarmPercent:
+    Type: Number
+    Default: 20
+    Description: >-
+      Kravet "minne over 80 %" uttryckt som tillgangligt minne under 20 %.
+      mem_used_percent raknar cache som ledigt; pa en t3.micro tar minnet slut (OOM)
+      innan det nar 80-85 %, sa larmet bygger pa det Linux sjalv bedomer som tillgangligt.
+  DiskAlarmPercent:
+    Type: Number
+    Default: 80
+    Description: Larm nar disken / pa den fullaste servern ar over detta
+  SiteCheckSchedule:
+    Type: String
+    Default: rate(5 minutes)
+    Description: Hur ofta nordvik-sajtkoll fragar sajten
+  BackupMaxAgeHours:
+    Type: Number
+    Default: 26
+    Description: Larm om senaste lyckade backup ar aldre an detta (natten kl. 03 + marginal)
+  LogGroupRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+
+Resources:
+  # ---------------- SNS: en kanal for alla larm ----------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${EnvName}-larm"
+      DisplayName: Nordvik larm
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail     # maste bekraftas med lanken i mailet "AWS Notification"
+
+  # ---------------- Larm pa webbservrarna, for hela gruppen ----------------
+  # Dimensionen ar AutoScalingGroupName, inte InstanceId: servrarna byts ut, gruppen finns kvar.
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-cpu-hog"
+      AlarmDescription: Gruppens genomsnittliga CPU ar hog trots skalningen
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-AsgName" }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref CpuAlarmPercent
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-minne"
+      AlarmDescription: Minnet ar over 80 % anvant (mindre an 20 % tillgangligt) pa minst en webbserver
+      Namespace: CWAgent
+      MetricName: mem_available_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-AsgName" }
+      Statistic: Minimum              # den server som har minst minne kvar
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: !Ref MemoryAvailableAlarmPercent
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-disk"
+      AlarmDescription: Disken / ar nastan full pa minst en webbserver (fran CloudWatch-agenten)
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-AsgName" }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: !Ref DiskAlarmPercent
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Larm pa lastbalanseraren ----------------
+  UnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-unhealthy"
+      AlarmDescription: Minst en webbserver klarar inte halsokontrollen i 3 minuter
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: TargetGroup
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-TargetGroupFullName" }
+        - Name: LoadBalancer
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-LoadBalancerFullName" }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 1
+      TreatMissingData: notBreaching   # inga sjuka servrar ger ofta inga data
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  Target5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-5xx"
+      AlarmDescription: WordPress svarar med serverfel (5xx) till besokarna
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: { "Fn::ImportValue": !Sub "${EnvName}-LoadBalancerFullName" }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 10
+      TreatMissingData: notBreaching   # inga fel ger inga data
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Larm pa databasen ----------------
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-db-cpu"
+      AlarmDescription: Databasens CPU ar hog i 10 minuter
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Sub "${EnvName}-db"
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 80
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  DbStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-db-lagring"
+      AlarmDescription: Mindre an 2 GB ledigt lagringsutrymme i databasen
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !Sub "${EnvName}-db"
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: 2147483648            # 2 GiB i byte
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Serverless: nordvik-sajtkoll ----------------
+  # Fragar sajten som en besokare och skickar Available (1 eller 0) och ResponseTimeMs
+  # till namnrymden Nordvik/SiteCheck.
+  SiteCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${EnvName}-sajtkoll"
+      RetentionInDays: !Ref LogGroupRetentionDays
+
+  SiteCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvName}-sajtkoll-role"
+      Description: nordvik-sajtkoll far skriva sin logg och skicka matvarden till Nordvik/SiteCheck
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sajtkoll
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SkrivEgenLogg
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${SiteCheckLogGroup.Arn}"
+              - Sid: SkickaMatvardenEndastSiteCheck
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"           # PutMetricData stodjer inte resurser, sa namnrymden begransas
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/SiteCheck
+
+  SiteCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SiteCheckLogGroup
+    Properties:
+      FunctionName: !Sub "${EnvName}-sajtkoll"
+      Description: Fragar Nordvik webbplats som en besokare och rapporterar till CloudWatch
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SiteCheckRole.Arn
+      Timeout: 20
+      MemorySize: 128
+      Environment:
+        Variables:
+          SITE_URL: { "Fn::ImportValue": !Sub "${EnvName}-WebUrl" }
+          SITE_NAME: !Ref EnvName
+      Code:
+        ZipFile: |
+          # nordvik-sajtkoll: fragar sajten som en besokare och skickar resultatet till
+          # CloudWatch. Available = 1 om startsidan svarar 200, annars 0.
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          import boto3
+
+          cloudwatch = boto3.client("cloudwatch")
+          SITE_URL = os.environ["SITE_URL"]
+          SITE_NAME = os.environ["SITE_NAME"]
+
+
+          def handler(event, context):
+              status, error = 0, ""
+              start = time.monotonic()
+              try:
+                  request = urllib.request.Request(
+                      SITE_URL + "/", headers={"User-Agent": "Nordvik-Sajtkoll/1.0"})
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      status = response.status
+                      response.read()
+              except urllib.error.HTTPError as e:
+                  status, error = e.code, str(e)
+              except Exception as e:  # tidsgrans, DNS, nekad anslutning
+                  error = str(e)
+              ms = round((time.monotonic() - start) * 1000)
+              ok = 1 if status == 200 else 0
+
+              dimensions = [{"Name": "Site", "Value": SITE_NAME}]
+              cloudwatch.put_metric_data(
+                  Namespace="Nordvik/SiteCheck",
+                  MetricData=[
+                      {"MetricName": "Available", "Dimensions": dimensions,
+                       "Value": ok, "Unit": "Count"},
+                      {"MetricName": "ResponseTimeMs", "Dimensions": dimensions,
+                       "Value": ms, "Unit": "Milliseconds"},
+                  ],
+              )
+              result = {"ok": ok, "status": status, "ms": ms, "url": SITE_URL}
+              if error:
+                  result["error"] = error
+              print(json.dumps(result))
+              return result
+
+  SiteCheckRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${EnvName}-sajtkoll-schema"
+      Description: Startar nordvik-sajtkoll med jamna mellanrum
+      ScheduleExpression: !Ref SiteCheckSchedule
+      State: ENABLED
+      Targets:
+        - Id: sajtkoll
+          Arn: !GetAtt SiteCheckFunction.Arn
+
+  SiteCheckPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SiteCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SiteCheckRule.Arn
+
+  SiteCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-sajtkoll"
+      AlarmDescription: Sajten svarar inte utifran, tva kontroller i rad
+      Namespace: Nordvik/SiteCheck
+      MetricName: Available
+      Dimensions:
+        - Name: Site
+          Value: !Ref EnvName
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      ComparisonOperator: LessThanThreshold
+      Threshold: 1
+      TreatMissingData: breaching      # en tyst kontroll ar ocksa ett fel
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Serverless: nordvik-backupkoll ----------------
+  # Kontrollerar varje timme att nattens backup finns: status/senaste-backup.txt och den
+  # senaste databasdumpen ska vara yngre an BackupMaxAgeHours, och dumpen far inte vara tom.
+  # En backup som tyst slutar fungera upptacks annars forst nar den behovs.
+  BackupCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${EnvName}-backupkoll"
+      RetentionInDays: !Ref LogGroupRetentionDays
+
+  BackupCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvName}-backupkoll-role"
+      Description: nordvik-backupkoll far lista backuperna, skriva sin logg och skicka matvarden
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: backupkoll
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SkrivEgenLogg
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${BackupCheckLogGroup.Arn}"
+              - Sid: ListaBackuperUtanAttLasaInnehall
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketArn" }
+                Condition:
+                  StringLike:
+                    s3:prefix: ["db/*", "status/*", "db/", "status/"]
+              - Sid: SkickaMatvardenEndastBackup
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/Backup
+
+  BackupCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BackupCheckLogGroup
+    Properties:
+      FunctionName: !Sub "${EnvName}-backupkoll"
+      Description: Kontrollerar att nattens backup av databas och filer finns i S3
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt BackupCheckRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUCKET: { "Fn::ImportValue": !Sub "${EnvName}-BackupBucketName" }
+          SITE_NAME: !Ref EnvName
+          MAX_AGE_HOURS: !Ref BackupMaxAgeHours
+      Code:
+        ZipFile: |
+          # nordvik-backupkoll: BackupOk = 1 om bade statusfilen och den senaste
+          # databasdumpen ar farska och dumpen inte ar tom, annars 0.
+          import datetime
+          import json
+          import os
+
+          import boto3
+
+          s3 = boto3.client("s3")
+          cloudwatch = boto3.client("cloudwatch")
+          BUCKET = os.environ["BUCKET"]
+          SITE_NAME = os.environ["SITE_NAME"]
+          MAX_AGE_HOURS = float(os.environ["MAX_AGE_HOURS"])
+
+
+          def newest(prefix):
+              best = None
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
+                  for obj in page.get("Contents", []):
+                      if best is None or obj["LastModified"] > best["LastModified"]:
+                          best = obj
+              return best
+
+
+          def age_hours(obj, now):
+              return (now - obj["LastModified"]).total_seconds() / 3600 if obj else 9999.0
+
+
+          def handler(event, context):
+              now = datetime.datetime.now(datetime.timezone.utc)
+              status = newest("status/senaste-backup.txt")
+              dump = newest("db/")
+              status_age = age_hours(status, now)
+              dump_age = age_hours(dump, now)
+              dump_size = dump["Size"] if dump else 0
+              ok = 1 if (status_age <= MAX_AGE_HOURS and dump_age <= MAX_AGE_HOURS
+                         and dump_size > 1024) else 0
+
+              dimensions = [{"Name": "Site", "Value": SITE_NAME}]
+              cloudwatch.put_metric_data(
+                  Namespace="Nordvik/Backup",
+                  MetricData=[
+                      {"MetricName": "BackupOk", "Dimensions": dimensions,
+                       "Value": ok, "Unit": "Count"},
+                      {"MetricName": "BackupAgeHours", "Dimensions": dimensions,
+                       "Value": round(max(status_age, dump_age), 1), "Unit": "None"},
+                  ],
+              )
+              result = {"ok": ok, "status_age_h": round(status_age, 1),
+                        "dump_age_h": round(dump_age, 1), "dump_bytes": dump_size,
+                        "dump": dump["Key"] if dump else None}
+              print(json.dumps(result))
+              return result
+
+  BackupCheckRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${EnvName}-backupkoll-schema"
+      Description: Startar nordvik-backupkoll varje timme
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: backupkoll
+          Arn: !GetAtt BackupCheckFunction.Arn
+
+  BackupCheckPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackupCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BackupCheckRule.Arn
+
+  BackupAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvName}-backup"
+      AlarmDescription: Nattens backup saknas, ar for gammal eller ar tom
+      Namespace: Nordvik/Backup
+      MetricName: BackupOk
+      Dimensions:
+        - Name: Site
+          Value: !Ref EnvName
+      Statistic: Minimum
+      Period: 3600
+      EvaluationPeriods: 1
+      ComparisonOperator: LessThanThreshold
+      Threshold: 1
+      TreatMissingData: breaching      # en kontroll som tystnar ar ocksa ett fel
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # ---------------- Sparade sokningar i Logs Insights ----------------
+  # Namn med snedstreck hamnar i en mapp, "nordvik", i listan Saved queries.
+  QueryStatusPerServer:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${EnvName}/statuskoder-per-server"
+      LogGroupNames:
+        - { "Fn::ImportValue": !Sub "${EnvName}-AccessLogGroup" }
+      QueryString: |
+        filter @message not like /ELB-HealthChecker/
+        | parse @message '* - - [*] "* * *" * * *' as ip, time, method, path, proto, status, bytes, rest
+        | stats count(*) as requests by status, @logStream
+        | sort requests desc
+
+  QueryErrorPages:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${EnvName}/felsidor-4xx-5xx"
+      LogGroupNames:
+        - { "Fn::ImportValue": !Sub "${EnvName}-AccessLogGroup" }
+      QueryString: |
+        filter @message not like /ELB-HealthChecker/
+        | parse @message '* - - [*] "* * *" * * *' as ip, time, method, path, proto, status, bytes, rest
+        | filter status like /^[45]/
+        | display @timestamp, status, method, path, @logStream
+        | sort @timestamp desc
+        | limit 50
+
+  QueryApacheErrors:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${EnvName}/apache-fel"
+      LogGroupNames:
+        - { "Fn::ImportValue": !Sub "${EnvName}-ErrorLogGroup" }
+      QueryString: |
+        fields @timestamp, @logStream, @message
+        | filter @message like /error|warn|PHP/
+        | sort @timestamp desc
+        | limit 50
+
+  QueryBackups:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${EnvName}/backup-historik"
+      LogGroupNames:
+        - { "Fn::ImportValue": !Sub "${EnvName}-BackupLogGroup" }
+      QueryString: |
+        fields @timestamp, @logStream, @message
+        | sort @timestamp desc
+        | limit 50
+
+  # ---------------- Dashboard: mar Nordvik bra? ----------------
+  # Larmen overst, detaljerna under.
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${EnvName}-drift"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {
+                "type": "alarm", "x": 0, "y": 0, "width": 24, "height": 3,
+                "properties": {
+                  "title": "Larm",
+                  "alarms": [
+                    "${CpuAlarm.Arn}", "${MemoryAlarm.Arn}", "${DiskAlarm.Arn}",
+                    "${UnhealthyAlarm.Arn}", "${SiteCheckAlarm.Arn}", "${Target5xxAlarm.Arn}",
+                    "${DbCpuAlarm.Arn}", "${DbStorageAlarm.Arn}", "${BackupAlarm.Arn}"
+                  ]
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 3, "width": 8, "height": 6,
+                "properties": {
+                  "title": "CPU f\u00f6r gruppen (%)", "region": "${AWS::Region}", "view": "timeSeries",
+                  "stat": "Average", "period": 60,
+                  "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${Asg}"]],
+                  "yAxis": {"left": {"min": 0, "max": 100}},
+                  "annotations": {"horizontal": [{"label": "Larm", "value": ${CpuAlarmPercent}}]}
+                }
+              },
+              {
+                "type": "metric", "x": 8, "y": 3, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Minne och disk, s\u00e4msta servern (%)", "region": "${AWS::Region}",
+                  "view": "timeSeries", "stat": "Maximum", "period": 60,
+                  "metrics": [
+                    ["CWAgent", "mem_available_percent", "AutoScalingGroupName", "${Asg}", {"label": "Minne tillg\u00e4ngligt (larm under ${MemoryAvailableAlarmPercent})", "stat": "Minimum"}],
+                    ["CWAgent", "mem_used_percent", "AutoScalingGroupName", "${Asg}", {"label": "Minne anv\u00e4nt"}],
+                    ["CWAgent", "disk_used_percent", "AutoScalingGroupName", "${Asg}", {"label": "Disk / anv\u00e4nt"}]
+                  ],
+                  "yAxis": {"left": {"min": 0, "max": 100}}
+                }
+              },
+              {
+                "type": "metric", "x": 16, "y": 3, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Servrar i gruppen", "region": "${AWS::Region}", "view": "timeSeries",
+                  "stat": "Maximum", "period": 60,
+                  "metrics": [
+                    ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Lb}", {"label": "Friska"}],
+                    ["AWS/ApplicationELB", "UnHealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Lb}", {"label": "Sjuka"}],
+                    ["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${Asg}", {"label": "I drift"}]
+                  ],
+                  "yAxis": {"left": {"min": 0}}
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 9, "width": 6, "height": 6,
+                "properties": {
+                  "title": "F\u00f6rfr\u00e5gningar senaste timmen", "region": "${AWS::Region}",
+                  "view": "singleValue", "stat": "Sum", "period": 3600,
+                  "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Lb}"]]
+                }
+              },
+              {
+                "type": "metric", "x": 6, "y": 9, "width": 9, "height": 6,
+                "properties": {
+                  "title": "F\u00f6rfr\u00e5gningar och fel", "region": "${AWS::Region}", "view": "timeSeries",
+                  "stat": "Sum", "period": 60,
+                  "metrics": [
+                    ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Lb}", {"label": "F\u00f6rfr\u00e5gningar"}],
+                    ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${Lb}", {"label": "5xx fr\u00e5n WordPress"}],
+                    ["AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", "LoadBalancer", "${Lb}", {"label": "4xx"}]
+                  ]
+                }
+              },
+              {
+                "type": "metric", "x": 15, "y": 9, "width": 9, "height": 6,
+                "properties": {
+                  "title": "Svarstid (sekunder och ms)", "region": "${AWS::Region}", "view": "timeSeries",
+                  "period": 300,
+                  "metrics": [
+                    ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Lb}", {"stat": "Average", "label": "Lastbalanseraren (s)"}],
+                    ["Nordvik/SiteCheck", "ResponseTimeMs", "Site", "${EnvName}", {"stat": "Average", "label": "Sajtkoll utifr\u00e5n (ms)", "yAxis": "right"}]
+                  ]
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 15, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Databasen", "region": "${AWS::Region}", "view": "timeSeries", "period": 300,
+                  "metrics": [
+                    ["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${EnvName}-db", {"stat": "Average", "label": "CPU (%)"}],
+                    ["AWS/RDS", "DatabaseConnections", "DBInstanceIdentifier", "${EnvName}-db", {"stat": "Maximum", "label": "Anslutningar"}],
+                    ["AWS/RDS", "FreeStorageSpace", "DBInstanceIdentifier", "${EnvName}-db", {"stat": "Minimum", "label": "Ledig lagring (byte)", "yAxis": "right"}]
+                  ]
+                }
+              },
+              {
+                "type": "log", "x": 12, "y": 15, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Statuskoder per server, senaste timmen", "region": "${AWS::Region}", "view": "table",
+                  "query": "SOURCE '${AccessLog}' | filter @message not like /ELB-HealthChecker/ | parse @message '* - - [*] \"* * *\" * * *' as ip, time, method, path, proto, status, bytes, rest | stats count(*) as requests by status, @logStream | sort requests desc"
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 21, "width": 12, "height": 5,
+                "properties": {
+                  "title": "Backup: timmar sedan senaste lyckade (larm \u00f6ver ${BackupMaxAgeHours})",
+                  "region": "${AWS::Region}", "view": "timeSeries", "stat": "Maximum", "period": 3600,
+                  "metrics": [["Nordvik/Backup", "BackupAgeHours", "Site", "${EnvName}", {"label": "Timmar sedan backup"}]],
+                  "yAxis": {"left": {"min": 0}}
+                }
+              },
+              {
+                "type": "metric", "x": 12, "y": 21, "width": 12, "height": 5,
+                "properties": {
+                  "title": "Sajten tillg\u00e4nglig utifr\u00e5n (1 = ja)", "region": "${AWS::Region}",
+                  "view": "timeSeries", "stat": "Minimum", "period": 300,
+                  "metrics": [["Nordvik/SiteCheck", "Available", "Site", "${EnvName}", {"label": "Available"}]],
+                  "yAxis": {"left": {"min": 0, "max": 1}}
+                }
+              }
+            ]
+          }
+        - Asg: { "Fn::ImportValue": !Sub "${EnvName}-AsgName" }
+          Tg: { "Fn::ImportValue": !Sub "${EnvName}-TargetGroupFullName" }
+          Lb: { "Fn::ImportValue": !Sub "${EnvName}-LoadBalancerFullName" }
+          AccessLog: { "Fn::ImportValue": !Sub "${EnvName}-AccessLogGroup" }
+
+Outputs:
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${EnvName}-drift"
+  SiteCheckFunctionName:
+    Value: !Ref SiteCheckFunction
+  BackupCheckFunctionName:
+    Value: !Ref BackupCheckFunction
+  AlarmNames:
+    Value: !Sub "${CpuAlarm}, ${MemoryAlarm}, ${DiskAlarm}, ${UnhealthyAlarm}, ${Target5xxAlarm}, ${DbCpuAlarm}, ${DbStorageAlarm}, ${SiteCheckAlarm}, ${BackupAlarm}"

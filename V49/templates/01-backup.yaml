@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik backup och budget - langlivade resurser som inte rivs med resten av miljon:
+  versionshanterad S3-bucket for backup av databas och filer (30 dagar) och en
+  kostnadsbudget med larm. Bucketen har DeletionPolicy Retain.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "[a-z][a-z0-9-]*"
+    Description: Miljons namn, anvands som prefix pa alla resurser
+  BackupBucketName:
+    Type: String
+    Description: Globalt unikt namn pa backup-bucketen
+  BackupRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Antal dagar som databasdumpar och gamla versioner av filer sparas
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Antal dagar som installationsloggar sparas
+  BudgetLimitUsd:
+    Type: Number
+    Default: 120
+    Description: Hogsta tillatna kostnad per manad i USD
+  AlarmEmail:
+    Type: String
+    Description: Driftmejlet som far budgetlarmen. Satts i parameters/<miljo>.local.env.
+    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
+    ConstraintDescription: Maste vara en e-postadress
+
+Resources:
+  # ---------------- Backup-bucket ----------------
+  # Servrarna far skriva och lasa men inte radera. Versionshanteringen gor att en
+  # overskriven fil finns kvar som tidigare version, och livscykelreglerna raderar
+  # gamla backuper efter 30 dagar. Raderingen gors av S3, inte av servrarna.
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BackupBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: databasdumpar-30-dagar
+            Status: Enabled
+            Prefix: db/
+            ExpirationInDays: !Ref BackupRetentionDays
+            NoncurrentVersionExpirationInDays: !Ref BackupRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          # uploads/ ar en spegel av portalens filer (aws s3 sync). Aktuella filer finns
+          # kvar, andrade och ersatta versioner sparas i 30 dagar.
+          - Id: filer-gamla-versioner-30-dagar
+            Status: Enabled
+            Prefix: uploads/
+            NoncurrentVersionExpirationInDays: !Ref BackupRetentionDays
+            ExpiredObjectDeleteMarker: true
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: status-gamla-versioner
+            Status: Enabled
+            Prefix: status/
+            NoncurrentVersionExpirationInDays: !Ref BackupRetentionDays
+          - Id: installationsloggar
+            Status: Enabled
+            Prefix: logs/
+            ExpirationInDays: !Ref LogRetentionDays
+            NoncurrentVersionExpirationInDays: 1
+      Tags:
+        - Key: Name
+          Value: !Ref BackupBucketName
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: KravKrypteradTrafik
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          # Andra lagret efter IAM-rollen: aven om rollen av misstag fick radera,
+          # nekar bucketen webbservrarna att radera backuper och andra skyddet.
+          - Sid: WebbservrarnaFarAldrigRadera
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketVersioning
+              - s3:PutBucketPolicy
+              - s3:DeleteBucket
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${EnvName}-web-ec2-role"
+
+  # ---------------- Budget med larm ----------------
+  # Ligger i den langlivade stacken, sa att kostnadsbevakningen finns kvar aven nar
+  # resten av miljon rivs.
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${EnvName}-budget"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlarmEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlarmEmail
+
+Outputs:
+  BackupBucketName:
+    Value: !Ref BackupBucket
+    Export:
+      Name: !Sub "${EnvName}-BackupBucketName"
+  BackupBucketArn:
+    Value: !GetAtt BackupBucket.Arn
+    Export:
+      Name: !Sub "${EnvName}-BackupBucketArn"
+  BudgetName:
+    Value: !Ref MonthlyBudget
