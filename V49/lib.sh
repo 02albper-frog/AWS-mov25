@@ -61,7 +61,7 @@ web_instances() {
   # shellcheck disable=SC2086
   aws ec2 describe-instances --region "$Region" --instance-ids $ids \
     --query 'Reservations[].Instances[].[InstanceId,PrivateIpAddress,Placement.AvailabilityZone]' \
-    --output text | sort
+    --output text | tr -d '\r' | sort   # tr: Windows-radslut från aws.exe
 }
 
 # on_host <privat-IP> <kommando>: kör på en viss webbserver via bastion
