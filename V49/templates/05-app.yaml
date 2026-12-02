@@ -287,7 +287,10 @@ Resources:
                 printf '#!/bin/bash\nexec php -d memory_limit=512M /usr/local/lib/wp-cli.phar "$@"\n' > /usr/local/bin/wp
                 chmod +x /usr/local/bin/wp
                 WP="/usr/local/bin/wp --allow-root --path=$WEBROOT"
-                $WP core download --locale=sv_SE
+                curl -fsSL https://sv.wordpress.org/latest-sv_SE.tar.gz \
+                  | tar -xzf - -C "$WEBROOT" --strip-components=1 \
+                  || curl -fsSL https://wordpress.org/latest.tar.gz \
+                  | tar -xzf - -C "$WEBROOT" --strip-components=1  
 
                 # ---- 4. EFS pa wp-content, med krypterad trafik (TLS) ----
                 mv "$WEBROOT/wp-content" /tmp/wp-content-original
